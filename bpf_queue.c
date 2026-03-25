@@ -84,6 +84,131 @@ struct ebpf_ctx {
 };
 
 static void
+dump_hex_ascii(const char *label, const void *buf, size_t len, size_t max_len)
+{
+	const unsigned char *p = buf;
+	size_t i, j, n;
+
+	n = len < max_len ? len : max_len;
+	qwarnx("%s: len=%zu dump=%zu", label, len, n);
+
+	for (i = 0; i < n; i += 16) {
+		char hex[16 * 3 + 1];
+		char asc[16 + 1];
+		size_t chunk = (n - i > 16) ? 16 : (n - i);
+		char *hp = hex;
+
+		memset(hex, 0, sizeof(hex));
+		memset(asc, 0, sizeof(asc));
+
+		for (j = 0; j < chunk; j++) {
+			unsigned char c = p[i + j];
+			snprintf(hp, 4, "%02x ", c);
+			hp += 3;
+			asc[j] = isprint(c) ? c : '.';
+		}
+		asc[chunk] = '\0';
+
+		qwarnx("  +0x%04zx  %-48s |%s|", i, hex, asc);
+	}
+
+	if (n < len)
+		qwarnx("  ... truncated, %zu bytes omitted", len - n);
+}
+
+static const char *
+vl_type_str(enum ebpf_varlen_field_type t)
+{
+	switch (t) {
+	case EBPF_VL_FIELD_CWD:
+		return "CWD";
+	case EBPF_VL_FIELD_PIDS_SS_CGROUP_PATH:
+		return "PIDS_SS_CGROUP_PATH";
+	case EBPF_VL_FIELD_FILENAME:
+		return "FILENAME";
+	case EBPF_VL_FIELD_ARGV:
+		return "ARGV";
+	case EBPF_VL_FIELD_ENV:
+		return "ENV";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static void
+dump_exec_event_debug(const struct ebpf_event_header *ev, size_t ev_len)
+{
+	const struct ebpf_process_exec_event *exec;
+	const char *base, *end, *cur;
+	uint32_t i, nfields;
+
+	if (ev == NULL) {
+		qwarnx("exec dump: ev=NULL");
+		return;
+	}
+	if (ev_len < sizeof(*ev)) {
+		qwarnx("exec dump: sample too short for header: ev_len=%zu need=%zu",
+		    ev_len, sizeof(*ev));
+		return;
+	}
+
+	base = (const char *)ev;
+	end = base + ev_len;
+	exec = (const struct ebpf_process_exec_event *)ev;
+
+	qwarnx("exec dump: ev=%p ev_len=%zu", ev, ev_len);
+	qwarnx("  hdr.ts=%llu hdr.ts_boot=%llu hdr.type=%llu",
+	    (unsigned long long)ev->ts,
+	    (unsigned long long)ev->ts_boot,
+	    (unsigned long long)ev->type);
+
+	dump_hex_ascii("  fixed exec struct bytes", exec,
+	    sizeof(*exec) < ev_len ? sizeof(*exec) : ev_len, 256);
+
+	nfields = exec->vl_fields.nfields;
+	cur = (const char *)exec->vl_fields.data;
+
+	qwarnx("  vl_fields: nfields=%u data=%p data_off=0x%zx sample_len=%zu",
+	    nfields, exec->vl_fields.data, (size_t)(cur - base), ev_len);
+
+	for (i = 0; i < nfields; i++) {
+		const struct ebpf_varlen_field *field;
+		size_t remain, need, off;
+
+		if (cur < base || cur > end) {
+			qwarnx("  field[%u]: cursor out of bounds: cur=%p base=%p end=%p",
+			    i, cur, base, end);
+			break;
+		}
+
+		remain = (size_t)(end - cur);
+		if (remain < sizeof(*field)) {
+			qwarnx("  field[%u]: truncated header at off=0x%zx remain=%zu need=%zu",
+			    i, (size_t)(cur - base), remain, sizeof(*field));
+			break;
+		}
+
+		field = (const struct ebpf_varlen_field *)cur;
+		off = (size_t)(cur - base);
+		need = sizeof(*field) + field->size;
+
+		qwarnx("  field[%u]: off=0x%zx type=%u(%s) size=%u need=%zu remain=%zu",
+		    i, off, field->type, vl_type_str(field->type),
+		    field->size, need, remain);
+
+		if (need > remain) {
+			qwarnx("  field[%u]: payload exceeds sample boundary", i);
+			break;
+		}
+
+		dump_hex_ascii("    field payload", field->data, field->size, 128);
+		cur += need;
+	}
+
+	dump_hex_ascii("  whole sample", ev, ev_len, 256);
+}
+
+static void
 ebpf_ctx_to_task(struct quark_queue *qq, struct ebpf_ctx *ebpf_ctx, struct raw_task *task)
 {
 	task->cap_inheritable = 0; /* unavailable */
@@ -128,7 +253,7 @@ ebpf_ctx_to_task(struct quark_queue *qq, struct ebpf_ctx *ebpf_ctx, struct raw_t
 }
 
 static struct raw_event *
-ebpf_events_to_raw(struct quark_queue *qq, struct ebpf_event_header *ev)
+ebpf_events_to_raw(struct quark_queue *qq, struct ebpf_event_header *ev, size_t ev_len)
 {
 	struct raw_event		*raw;
 	struct ebpf_varlen_field	*field;
@@ -226,6 +351,8 @@ ebpf_events_to_raw(struct quark_queue *qq, struct ebpf_event_header *ev)
 		ebpf_ctx.cgroup = NULL;
 		ebpf_ctx.env = NULL;
 		ebpf_ctx.env_len = 0;
+
+		dump_exec_event_debug(ev, ev_len);
 
 		FOR_EACH_VARLEN_FIELD(exec->vl_fields, field) {
 			switch (field->type) {
@@ -876,7 +1003,7 @@ bpf_ringbuf_cb(void *vqq, void *vdata, size_t len)
 		qev->bypass = ev;
 		qev->events = QUARK_EV_BYPASS;
 	} else {
-		raw = ebpf_events_to_raw(qq, ev);
+		raw = ebpf_events_to_raw(qq, ev, len);
 		if (raw != NULL && raw_event_insert(qq, raw) == -1)
 			raw_event_free(raw);
 	}
